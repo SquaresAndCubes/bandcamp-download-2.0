@@ -12,9 +12,10 @@ WORKDIR /app
 # Only the code goes in the image: the login cookie comes from .env at runtime.
 COPY bandcamp_download.py scheduler.py ./
 
+# Defaults for running the image on its own; docker-compose.yml sets its own
+# BANDCAMP_TEMP_DIR (/work) and the schedule (SYNC_TIME defaults to 04:00 in scheduler.py).
 ENV PYTHONUNBUFFERED=1 \
     TZ=UTC \
-    SYNC_TIME=04:00 \
     BANDCAMP_SYNC_DEST=/music \
     BANDCAMP_TEMP_DIR=/tmp \
     BANDCAMP_LOG_DIR=/music/.bandcamp-sync-logs \

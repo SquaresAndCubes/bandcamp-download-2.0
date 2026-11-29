@@ -85,6 +85,7 @@ Exit codes: 0 ok, 1 error or some shows failed, 3 not logged in.
 
 import argparse
 import concurrent.futures
+import datetime
 import html
 import http.cookiejar
 import json
@@ -100,6 +101,9 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))  # this script's folder
+
 
 def load_env_file(path):
     """Read BANDCAMP_* and NOTIFY_* settings from a .env file (KEY=value lines) next to this
@@ -120,32 +124,38 @@ def load_env_file(path):
                 os.environ[m.group(1)] = value
 
 
-load_env_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+load_env_file(os.path.join(HERE, ".env"))
+
+
+def env_flag(name, default):
+    """An on/off setting: 1, true or yes (any case) means on."""
+    return (os.environ.get(name) or default).strip().lower() in ("1", "true", "yes")
+
 
 # Settings. Each comes from the environment variable named here, or from the same
 # line in .env next to this script (see .env.example).
 # Your collection, e.g. https://bandcamp.com/your-username [BANDCAMP_COLLECTION_URL]
 COLLECTION_URL = os.environ.get("BANDCAMP_COLLECTION_URL") or ""
 # Login cookie: BANDCAMP_IDENTITY, else the contents of identity.txt next to this script.
-DEFAULT_IDENTITY = ""
-IDENTITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "identity.txt")
+IDENTITY_FILE = os.path.join(HERE, "identity.txt")
 SYNC_DEST = os.environ.get("BANDCAMP_SYNC_DEST") or ""  # default --dest for --sync / --fix-names
 SYNC_BAND = os.environ.get("BANDCAMP_SYNC_BAND") or "STS9"                      # default --band for --sync
 # Where zips are downloaded and unpacked temporarily [BANDCAMP_TEMP_DIR]
 TEMP_ROOT = os.environ.get("BANDCAMP_TEMP_DIR") or os.path.expanduser("~/Downloads")
 # Undo scripts from --fix-names go here [BANDCAMP_LOG_DIR]
-LOG_DIR = os.environ.get("BANDCAMP_LOG_DIR") or os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.environ.get("BANDCAMP_LOG_DIR") or HERE
 # Push notification for each downloaded show, via ntfy [NOTIFY_URL, NOTIFY_DOWNLOADS, NOTIFY_TOKEN]
 NOTIFY_URL = (os.environ.get("NOTIFY_URL") or "").strip()
-NOTIFY_DOWNLOADS = (os.environ.get("NOTIFY_DOWNLOADS") or "true").strip().lower() in ("1", "true", "yes")
+NOTIFY_DOWNLOADS = env_flag("NOTIFY_DOWNLOADS", "true")
 # Summary notification at the end of every --sync, even when nothing was new [NOTIFY_SYNC]
-NOTIFY_SYNC = (os.environ.get("NOTIFY_SYNC") or "true").strip().lower() in ("1", "true", "yes")
+NOTIFY_SYNC = env_flag("NOTIFY_SYNC", "true")
 for _stream in (sys.stdout, sys.stderr):
     try:  # a console that can't show a character (e.g. on Windows) prints ? instead of crashing
         _stream.reconfigure(errors="replace")
     except (AttributeError, ValueError):
         pass
 INTERACTIVE = sys.stdout.isatty()  # in Docker logs, show progress in steps instead of live
+FORMATS = ("flac", "mp3-320", "mp3-v0", "aac-hi", "vorbis", "alac", "wav", "aiff-lossless")
 COPY_WORKERS = 4         # files copied to --dest at the same time
 COPY_CHUNK = 4 * 2**20   # 4 MB reads/writes; fine locally, and large chunks help on network shares
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -357,7 +367,6 @@ def copy_tree_fast(src, dst, workers=COPY_WORKERS):
     total = sum(size for _, _, size in files) or 1
     done = 0
     lock = threading.Lock()
-    start = time.monotonic()
     progress = Progress("Copied")
 
     def report(n):
@@ -380,12 +389,12 @@ def copy_tree_fast(src, dst, workers=COPY_WORKERS):
                 f.result()  # re-raise the first copy error
     finally:
         progress.finish()  # end the progress line
-    print(f"  Copied in {time.monotonic() - start:.1f}s")
+    print(f"  Copied in {time.monotonic() - progress.start:.1f}s")
 
 
 def download_show(opener, url, dest_root, slug, fallback_name):
     """Download and extract one show into dest_root/slug.
-    The zip is downloaded and extracted in a temp folder in ~/Downloads that is
+    The zip is downloaded and extracted in a temp folder in TEMP_ROOT that is
     always deleted, so no .zip (or partial show folder) is ever left behind,
     even if something fails midway."""
     os.makedirs(TEMP_ROOT, exist_ok=True)
@@ -406,16 +415,38 @@ def download_show(opener, url, dest_root, slug, fallback_name):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def has_visible_files(path):
+    """True if the folder has anything in it besides hidden files like .DS_Store."""
+    return any(not n.startswith(".") for n in os.listdir(path))
+
+
+def require_dir(path):
+    """Exit if the music folder is missing. It's never created: a typo, or a share or
+    external drive that isn't mounted, would mean downloading to the wrong place."""
+    if not os.path.isdir(path):
+        sys.exit(f"{path} doesn't exist. Check the path (and, if it's on a "
+                 "network share or external drive, that it's mounted).")
+
+
+def confirm(question):
+    """Ask a y/N question; anything but y or yes (or no input at all) means no."""
+    try:
+        answer = input(f"\n{question} [y/N] ")
+    except EOFError:
+        answer = ""
+    return answer.strip().lower() in ("y", "yes")
+
+
 def is_downloaded(dest_root, item):
     """A show counts as downloaded if its slug-named folder exists and isn't empty."""
     d = os.path.join(dest_root, show_slug(item))
-    return os.path.isdir(d) and any(not n.startswith(".") for n in os.listdir(d))
+    return os.path.isdir(d) and has_visible_files(d)
 
 
 def find_date(s):
     """Pull a show date out of a slug, folder name or title, as 'YYYYMMDD'.
     Handles 20161229, 2017-12-04, 2018-1124, 2026.05.08 and 050826 (MMDDYY)."""
-    s = s.replace("​", "")  # some Bandcamp titles contain zero-width spaces
+    s = s.replace("\u200b", "")  # some Bandcamp titles contain zero-width spaces
     patterns = [(r"(?<!\d)((?:19|20)\d\d)[.\-]?(\d\d)[.\-]?(\d\d)(?!\d)", "ymd"),
                 (r"(?<!\d)((?:19|20)\d\d)-(\d\d)(\d\d)(?!\d)", "ymd"),
                 (r"^(\d\d)(\d\d)(\d\d)(?!\d)", "mdy")]
@@ -433,7 +464,7 @@ _STOPWORDS = {"the", "at", "of", "and", "in", "live", "night", "set", "sets", "m
 
 def name_words(s):
     """Distinctive words in a name, plus a night tag like 'n2' for 'night-2' / 'N2'."""
-    s = s.lower().replace("​", "")
+    s = s.lower().replace("\u200b", "")
     nights = {f"n{d}" for d in re.findall(r"(?:night|\bn)[\s\-_]*(\d)(?!\d)", s)}
     s = re.sub(r"\d+", " ", s)
     words = {w for w in re.split(r"[^a-z]+", s) if len(w) > 1 and w not in _STOPWORDS}
@@ -451,7 +482,6 @@ def nights_conflict(a, b):
 
 
 def days_apart(a, b):
-    import datetime
     try:
         da, db = (datetime.date(int(x[:4]), int(x[4:6]), int(x[6:])) for x in (a, b))
     except ValueError:
@@ -515,9 +545,7 @@ def fix_folder_names(opener, data, args):
     """Rename existing show folders whose names don't match the Bandcamp slug
     (e.g. renamed releases, other date formats) to the current slug.
     Previews everything, asks first, and writes an undo script."""
-    if not os.path.isdir(args.dest):
-        sys.exit(f"{args.dest} doesn't exist. Check the path (and, if it's on a "
-                 "network share or external drive, that it's mounted).")
+    require_dir(args.dest)
     print("Scanning the whole collection...")
     shows = [it for it in fetch_all_items(opener, data, {})
              if band_matches(it, args.band)]
@@ -538,14 +566,9 @@ def fix_folder_names(opener, data, args):
         print(f"  {n:>3}. {old}\n       -> {new}{tag}")
     if args.list or args.dry_run:
         return
-    if not args.yes:
-        try:
-            ok = input(f"\nRename these {len(renames)} folders? [y/N] ")
-        except EOFError:
-            ok = ""
-        if ok.strip().lower() not in ("y", "yes"):
-            print("Cancelled. Nothing renamed.")
-            return
+    if not args.yes and not confirm(f"Rename these {len(renames)} folders?"):
+        print("Cancelled. Nothing renamed.")
+        return
     os.makedirs(LOG_DIR, exist_ok=True)
     windows = os.name == "nt"
     log_path = os.path.join(LOG_DIR, time.strftime("undo_renames_%Y%m%d-%H%M%S")
@@ -698,8 +721,6 @@ def set_identity(collection_url):
                  "Nothing saved. (Copied the whole value? Logged in to the right account?)")
     print(f"Works: logged in as {(data.get('fan_data') or {}).get('username')}.")
 
-    here = os.path.dirname(os.path.abspath(__file__))
-
     def write_private(path, text):
         tmp = path + ".new"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -709,7 +730,7 @@ def set_identity(collection_url):
 
     write_private(IDENTITY_FILE, cookie + "\n")
     print(f"Saved to {IDENTITY_FILE}")
-    env_path = os.path.join(here, ".env")
+    env_path = os.path.join(HERE, ".env")
     if os.path.exists(env_path):
         with open(env_path, encoding="utf-8-sig") as f:
             lines = f.read().splitlines()
@@ -730,12 +751,14 @@ def main():
                          "(default: BANDCAMP_COLLECTION_URL in .env)")
     ap.add_argument("--count", type=int, default=10, help="how many recent shows to list")
     ap.add_argument("--latest", action="store_true", help="download the newest show without asking")
-    ap.add_argument("--format", default="flac")
+    ap.add_argument("--format", default="flac", choices=FORMATS, help="audio format (default: flac)")
     ap.add_argument("--dest", "--out",
                     help="folder to put the extracted show folders in (default: current "
                          "folder; with --sync / --fix-names, BANDCAMP_SYNC_DEST in .env)")
     ap.add_argument("--list", action="store_true", help="only list shows, don't download")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="find the download links but don't download "
+                         "(with --latest: a quick check that the login works)")
     ap.add_argument("--sync", action="store_true",
                     help="scan the whole collection and download every show not already in --dest")
     ap.add_argument("--band", default=SYNC_BAND,
@@ -766,7 +789,7 @@ def main():
         set_identity(args.url)
         return
 
-    identity = os.environ.get("BANDCAMP_IDENTITY", "").strip() or DEFAULT_IDENTITY
+    identity = os.environ.get("BANDCAMP_IDENTITY", "").strip()
     if not identity and os.path.exists(IDENTITY_FILE):
         with open(IDENTITY_FILE, encoding="utf-8-sig") as f:
             identity = f.read().strip()
@@ -787,14 +810,10 @@ def main():
         return
 
     if args.sync:
-        # Don't create the folder: a typo, or a share or external drive that isn't mounted,
-        # would otherwise mean downloading everything to the wrong place.
-        if not os.path.isdir(args.dest):
-            sys.exit(f"{args.dest} doesn't exist. Check the path (and, if it's on a "
-                     "network share or external drive, that it's mounted).")
+        require_dir(args.dest)
         # An empty folder usually means the wrong path or an unmounted share/drive (Docker
         # creates an empty mount point), and syncing would re-download the whole collection.
-        if not args.allow_empty and not any(not n.startswith(".") for n in os.listdir(args.dest)):
+        if not args.allow_empty and not has_visible_files(args.dest):
             sys.exit(f"{args.dest} is empty. Is that the right folder (and, if it's on a "
                      "network share or external drive, is it mounted)? "
                      "(Use --allow-empty if you really want to download everything into it.)")
@@ -823,15 +842,11 @@ def main():
         print_menu(missing)
         if args.list:
             return
-        if not args.yes and not args.dry_run:
-            try:
-                noun = "show" if len(missing) == 1 else "shows"
-                ok = input(f"\nDownload {len(missing)} {noun} to {args.dest}? [y/N] ")
-            except EOFError:
-                ok = ""
-            if ok.strip().lower() not in ("y", "yes"):
-                print("Cancelled.")
-                return
+        noun = "show" if len(missing) == 1 else "shows"
+        if (not args.yes and not args.dry_run
+                and not confirm(f"Download {len(missing)} {noun} to {args.dest}?")):
+            print("Cancelled.")
+            return
         chosen = missing
     else:
         items = latest_items(data, max(args.count, 1))

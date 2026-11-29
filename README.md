@@ -251,6 +251,9 @@ Each setting can go in `.env` next to the script or be set as an environment var
 | `BANDCAMP_TEMP_DIR` | your `Downloads` folder | Where zips are downloaded and unpacked temporarily. |
 | `BANDCAMP_LOG_DIR` | the script's folder | Where `--fix-names` writes undo files. |
 | `NOTIFY_URL` | none | ntfy topic for push notifications (see [Notifications](#notifications-optional)). |
+| `NOTIFY_DOWNLOADS` | `true` | `false` skips the per-show "new show" notifications. |
+| `NOTIFY_SYNC` | `true` | `false` skips the summary after each `--sync`. |
+| `NOTIFY_TOKEN` | none | Access token, only if your ntfy topic is protected. |
 
 ### Exit codes
 
